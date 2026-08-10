@@ -3,12 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>מגלה פלינדרומים / תיבות ארוכות / ספירת אות / חפיפת מילים / דילוגי אותיות</title>
+  <title>מגלה פלינדרומים / תיבות ארוכות / ספירת אות / חפיפת מילים / דילוגי אותיות / אותיות במילים / אתב״ש</title>
 
+  <script src="https://cdn.tailwindcss.com"></script>
   <script>
     tailwind.config = {};
   </script>
-  <script src="https://cdn.tailwindcss.com"></script>
 
   <link href="https://fonts.googleapis.com/css2?family=Assistant:wght@400;700&family=Frank+Ruhl+Libre:wght@700&display=swap" rel="stylesheet">
 
@@ -134,6 +134,217 @@
         if (normA.slice(normA.length - k) === normB.slice(0, k)) return k;
       }
       return 0;
+    }
+
+    // ---------- Atbash helpers ----------
+    const ATBASH_MAP = {
+      'א':'ת', 'ב':'ש', 'ג':'ר', 'ד':'ק', 'ה':'צ', 'ו':'פ',
+      'ז':'ע', 'ח':'ס', 'ט':'נ', 'י':'מ', 'כ':'ל', 'ל':'כ',
+      'מ':'י', 'נ':'ט', 'ס':'ח', 'ע':'ז', 'פ':'ו', 'צ':'ה',
+      'ק':'ד', 'ר':'ג', 'ש':'ב', 'ת':'א'
+    };
+
+    const GEMATRIA_VALUES = {
+      'א':1, 'ב':2, 'ג':3, 'ד':4, 'ה':5, 'ו':6, 'ז':7, 'ח':8, 'ט':9,
+      'י':10, 'כ':20, 'ל':30, 'מ':40, 'נ':50, 'ס':60, 'ע':70, 'פ':80,
+      'צ':90, 'ק':100, 'ר':200, 'ש':300, 'ת':400
+    };
+
+    const FINAL_LETTER_MAP = { 'כ':'ך', 'מ':'ם', 'נ':'ן', 'פ':'ף', 'צ':'ץ' };
+
+    function atbashHebrew(text) {
+      return Array.from(cleanForComparison(text)).map(letter => ATBASH_MAP[letter] || '').join('');
+    }
+
+    function atbashHebrewForDisplay(text) {
+      const converted = atbashHebrew(text);
+      if (!converted) return '';
+      const lastIndex = converted.length - 1;
+      return converted.slice(0, lastIndex) + (FINAL_LETTER_MAP[converted[lastIndex]] || converted[lastIndex]);
+    }
+
+    function gematriaValue(text) {
+      return Array.from(cleanForComparison(text))
+        .reduce((total, letter) => total + (GEMATRIA_VALUES[letter] || 0), 0);
+    }
+
+    function highlightVerseWordsHtml(verseDisplay, verseScan, selectedIndexes) {
+      const scanStart = verseDisplay.indexOf(verseScan);
+      const textToHighlight = scanStart >= 0 ? verseScan : verseDisplay;
+      const prefix = scanStart >= 0 ? verseDisplay.slice(0, scanStart) : '';
+      const suffix = scanStart >= 0 ? verseDisplay.slice(scanStart + verseScan.length) : '';
+      const selected = new Set(selectedIndexes);
+      const wordPattern = /[\u05D0-\u05EA][\u05D0-\u05EA\u0591-\u05C7]*/g;
+      let html = escapeHtml(prefix);
+      let lastIndex = 0;
+      let wordIndex = 0;
+      let match;
+
+      while ((match = wordPattern.exec(textToHighlight)) !== null) {
+        html += escapeHtml(textToHighlight.slice(lastIndex, match.index));
+        const safeWord = escapeHtml(match[0]);
+        html += selected.has(wordIndex)
+          ? `<span class="px-1 rounded bg-cyan-200 font-bold text-stone-900">${safeWord}</span>`
+          : safeWord;
+        lastIndex = match.index + match[0].length;
+        wordIndex++;
+      }
+
+      html += escapeHtml(textToHighlight.slice(lastIndex));
+      html += escapeHtml(suffix);
+      return html;
+    }
+
+    function findAtbashMatches(rawText, targetInput) {
+      const target = cleanForComparison(targetInput);
+      if (!target) return [];
+      const targetDisplay = String(targetInput || '')
+        .replace(/[\u0591-\u05C7]/g, '')
+        .replace(/[^\u05D0-\u05EA]/g, '');
+      const matches = [];
+
+      splitIntoVerses(rawText).forEach((verse, verseIndex) => {
+        const verseRaw = String(verse || '').trim();
+        const verseDisplay = stripMasoraMarkers(verseRaw).replace(/\s+/g, ' ').trim();
+        const verseScan = stripVerseRefs(verseDisplay).replace(/\s+/g, ' ').trim();
+        const words = extractWords(verseScan.replace(/[-–—]/g, ' '));
+
+        words.forEach((word, wordIndex) => {
+          if (atbashHebrew(word) !== target) return;
+          matches.push({
+            target,
+            targetDisplay,
+            decodedWord: word,
+            verseDisplay,
+            verseIndex,
+            wordIndex,
+            sourceHtml: highlightVerseWordsHtml(verseDisplay, verseScan, [wordIndex])
+          });
+        });
+      });
+
+      return matches;
+    }
+
+    // ---------- Word-letter search helpers ----------
+    function wordLetterAt(word, position, side) {
+      const clean = cleanForComparison(word);
+      if (!clean || position < 1 || position > clean.length) return '';
+      return side === 'end' ? clean[clean.length - position] : clean[position - 1];
+    }
+
+    function highlightWordLetterHtml(word, position, side) {
+      const chars = Array.from(String(word || ''));
+      const baseIndexes = [];
+      chars.forEach((ch, index) => { if (isHebrewLetter(ch)) baseIndexes.push(index); });
+      const selectedBase = side === 'end'
+        ? baseIndexes[baseIndexes.length - position]
+        : baseIndexes[position - 1];
+      if (selectedBase === undefined) return escapeHtml(word);
+
+      let html = '';
+      for (let i = 0; i < chars.length; i++) {
+        if (i === selectedBase) {
+          let token = chars[i];
+          while (i + 1 < chars.length && isNikud(chars[i + 1])) token += chars[++i];
+          html += `<span class="px-1 rounded bg-fuchsia-200 font-bold text-stone-900">${escapeHtml(token)}</span>`;
+        } else {
+          html += escapeHtml(chars[i]);
+        }
+      }
+      return html;
+    }
+
+    function highlightVerseWordLettersHtml(verseDisplay, verseScan, selectedIndexes, position, side) {
+      const scanStart = verseDisplay.indexOf(verseScan);
+      const textToHighlight = scanStart >= 0 ? verseScan : verseDisplay;
+      const prefix = scanStart >= 0 ? verseDisplay.slice(0, scanStart) : '';
+      const suffix = scanStart >= 0 ? verseDisplay.slice(scanStart + verseScan.length) : '';
+      const selected = new Set(selectedIndexes);
+      const wordPattern = /[\u05D0-\u05EA][\u05D0-\u05EA\u0591-\u05C7]*/g;
+      let html = escapeHtml(prefix);
+      let lastIndex = 0;
+      let wordIndex = 0;
+      let match;
+
+      while ((match = wordPattern.exec(textToHighlight)) !== null) {
+        html += escapeHtml(textToHighlight.slice(lastIndex, match.index));
+        html += selected.has(wordIndex)
+          ? highlightWordLetterHtml(match[0], position, side)
+          : escapeHtml(match[0]);
+        lastIndex = match.index + match[0].length;
+        wordIndex++;
+      }
+
+      html += escapeHtml(textToHighlight.slice(lastIndex));
+      html += escapeHtml(suffix);
+      return html;
+    }
+
+    function findWordLetterMatches(rawText, targetInput, positionChoice, sideChoice, directionChoice, orderChoice) {
+      const target = cleanForComparison(targetInput);
+      if (!target) return [];
+      const targetDisplay = String(targetInput || '')
+        .replace(/[\u0591-\u05C7]/g, '')
+        .replace(/[^\u05D0-\u05EA]/g, '');
+
+      const positions = positionChoice === 'all' ? [1, 2, 3, 4] : [Number(positionChoice)];
+      const sides = sideChoice === 'both' ? ['start', 'end'] : [sideChoice];
+      // With free letter order, forward/backward describe the same group of words.
+      // Scan it once in textual order to avoid duplicate results.
+      const directions = orderChoice === 'any'
+        ? ['forward']
+        : (directionChoice === 'both' ? ['forward', 'backward'] : [directionChoice]);
+      const targetKey = orderChoice === 'any'
+        ? Array.from(target).sort().join('')
+        : target;
+      const verses = splitIntoVerses(rawText);
+      const matches = [];
+      const seen = new Set();
+
+      verses.forEach((verse, verseIndex) => {
+        const verseRaw = String(verse || '').trim();
+        const verseDisplay = stripMasoraMarkers(verseRaw).replace(/\s+/g, ' ').trim();
+        const verseScan = stripVerseRefs(verseDisplay).replace(/\s+/g, ' ').trim();
+        const words = extractWords(verseScan.replace(/[-–—]/g, ' '));
+
+        positions.forEach((position) => sides.forEach((side) => directions.forEach((direction) => {
+          const step = direction === 'backward' ? -1 : 1;
+          for (let start = 0; start < words.length; start++) {
+            const indexes = Array.from({ length: target.length }, (_, offset) => start + (offset * step));
+            if (indexes.some(index => index < 0 || index >= words.length)) continue;
+
+            const selected = indexes.map(index => wordLetterAt(words[index], position, side));
+            if (selected.some(letter => !letter)) continue;
+            const selectedText = selected.join('');
+            const selectedKey = orderChoice === 'any'
+              ? Array.from(selectedText).sort().join('')
+              : selectedText;
+            if (selectedKey !== targetKey) continue;
+
+            const rangeKey = [...indexes].sort((a, b) => a - b).join('-');
+            const key = `${verseIndex}|${position}|${side}|${direction}|${rangeKey}|${target}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+
+            const orderedWords = indexes.map(index => words[index]);
+            matches.push({
+              target,
+              targetDisplay,
+              position,
+              side,
+              direction,
+              order: orderChoice,
+              selectedText,
+              words: orderedWords,
+              verseDisplay,
+              sourceHtml: highlightVerseWordLettersHtml(verseDisplay, verseScan, indexes, position, side)
+            });
+          }
+        })));
+      });
+
+      return matches;
     }
 
     // ---------- Skip Search helpers ----------
@@ -334,6 +545,14 @@
       const [skipMax, setSkipMax] = React.useState(20);
       const [skipDirection, setSkipDirection] = React.useState('both');
 
+      const [wordLetterTarget, setWordLetterTarget] = React.useState('');
+      const [wordLetterPosition, setWordLetterPosition] = React.useState('all');
+      const [wordLetterSide, setWordLetterSide] = React.useState('both');
+      const [wordLetterDirection, setWordLetterDirection] = React.useState('both');
+      const [wordLetterOrder, setWordLetterOrder] = React.useState('exact');
+
+      const [atbashTarget, setAtbashTarget] = React.useState('');
+
       const [isSearching, setIsSearching] = React.useState(false);
       const [progressPct, setProgressPct] = React.useState(0);
       const [progressText, setProgressText] = React.useState('');
@@ -357,7 +576,9 @@
               f.kind === 'pal' ? 'פלינדרום' :
               f.kind === 'long' ? 'תיבה ארוכה' :
               f.kind === 'letterCount' ? 'ספירת אות' :
-              f.kind === 'skipSearch' ? 'דילוגי אותיות' : 'חפיפת מילים';
+              f.kind === 'skipSearch' ? 'דילוגי אותיות' :
+              f.kind === 'wordLetters' ? 'אותיות במילים' :
+              f.kind === 'atbash' ? 'אתב״ש' : 'חפיפת מילים';
             const metricLabel = f.kind === 'letterCount'
               ? `${(f.meta?.displayLetter ?? '')}×${f.length}` : String(f.length);
             const details = f.meta?.details || '';
@@ -453,13 +674,65 @@
           mode === 'pal' ? 'מחפש פלינדרומים…' :
           mode === 'long' ? 'מחפש תיבות ארוכות…' :
           mode === 'overlap' ? 'מחפש חפיפות בין מילים…' :
-          mode === 'skipSearch' ? 'מחפש דילוגי אותיות…' :
-          'סופר אות בפסוקים…'
+              mode === 'skipSearch' ? 'מחפש דילוגי אותיות…' :
+              mode === 'wordLetters' ? 'מחפש אותיות במילים…' :
+              mode === 'atbash' ? 'מחפש בקוד אתב״ש…' :
+              'סופר אות בפסוקים…'
         );
         await yieldToUI();
 
         try {
           if (!verses.length && mode !== 'skipSearch') { setResults([]); return; }
+
+          // ---- ATBASH ----
+          if (mode === 'atbash') {
+            const target = cleanForComparison(atbashTarget);
+            if (!target) { setResults([]); return; }
+            const matches = findAtbashMatches(inputText, atbashTarget);
+            setResults(matches.map((match, idx) => ({
+              kind: 'atbash',
+              text: `${match.targetDisplay || match.target} ⇄ ${match.decodedWord}`,
+              sourceText: match.verseDisplay,
+              sourceHtml: match.sourceHtml,
+              location: 'לחץ לזיהוי מקור',
+              length: match.target.length,
+              wordCount: 1,
+              meta: { details: `קוד אתב״ש: ${match.targetDisplay || match.target} • מילה: ${match.decodedWord}` },
+              id: Math.random() + idx
+            })));
+            return;
+          }
+
+          // ---- NTH LETTER OF EACH WORD ----
+          if (mode === 'wordLetters') {
+            const target = cleanForComparison(wordLetterTarget);
+            if (!target) { setResults([]); return; }
+            const sideLabel = { start: 'מתחילת המילה', end: 'מסוף המילה' };
+            const directionLabel = { forward: 'קדימה', backward: 'אחורה' };
+            const orderLabel = { exact: 'לפי הסדר', any: 'בכל סדר' };
+            const matches = findWordLetterMatches(
+              inputText, wordLetterTarget, wordLetterPosition, wordLetterSide, wordLetterDirection, wordLetterOrder
+            );
+            setResults(matches.map((match, idx) => ({
+              kind: 'wordLetters',
+              text: match.targetDisplay || match.target,
+              sourceText: match.verseDisplay,
+              sourceHtml: match.sourceHtml,
+              location: 'לחץ לזיהוי מקור',
+              length: match.target.length,
+              wordCount: match.words.length,
+              meta: {
+                details: `אות ${match.position} ${sideLabel[match.side]} • ${orderLabel[match.order]}${match.order === 'exact' ? ` • קריאה ${directionLabel[match.direction]}` : ` • נמצא: ${match.selectedText}`}`,
+                position: match.position,
+                side: match.side,
+                direction: match.direction,
+                order: match.order,
+                selectedText: match.selectedText
+              },
+              id: Math.random() + idx
+            })));
+            return;
+          }
 
           // ---- SKIP SEARCH ----
           if (mode === 'skipSearch') {
@@ -638,17 +911,19 @@
       };
 
       const kindChip = (kind) => {
-        const cls = kind === 'pal' ? 'bg-amber-100 text-amber-800' : kind === 'long' ? 'bg-sky-100 text-sky-800' : kind === 'letterCount' ? 'bg-teal-100 text-teal-800' : kind === 'skipSearch' ? 'bg-indigo-100 text-indigo-800' : 'bg-violet-100 text-violet-800';
-        const label = kind === 'pal' ? 'פלינדרום' : kind === 'long' ? 'תיבה ארוכה' : kind === 'letterCount' ? 'ספירת אות' : kind === 'skipSearch' ? 'דילוגי אותיות' : 'חפיפת מילים';
+        const cls = kind === 'pal' ? 'bg-amber-100 text-amber-800' : kind === 'long' ? 'bg-sky-100 text-sky-800' : kind === 'letterCount' ? 'bg-teal-100 text-teal-800' : kind === 'skipSearch' ? 'bg-indigo-100 text-indigo-800' : kind === 'wordLetters' ? 'bg-fuchsia-100 text-fuchsia-800' : kind === 'atbash' ? 'bg-cyan-100 text-cyan-800' : 'bg-violet-100 text-violet-800';
+        const label = kind === 'pal' ? 'פלינדרום' : kind === 'long' ? 'תיבה ארוכה' : kind === 'letterCount' ? 'ספירת אות' : kind === 'skipSearch' ? 'דילוגי אותיות' : kind === 'wordLetters' ? 'אותיות במילים' : kind === 'atbash' ? 'אתב״ש' : 'חפיפת מילים';
         return React.createElement('span', { className: `text-[10px] font-bold px-2 py-1 rounded-full ${cls}` }, label);
       };
 
-      const actionLabel = mode === 'pal' ? 'נתח פלינדרומים' : mode === 'long' ? 'מצא תיבות ארוכות' : mode === 'overlap' ? 'מצא חפיפות מילים' : mode === 'skipSearch' ? 'חפש בדילוגי אותיות' : 'מצא פסוקים לפי ספירת אות';
+      const actionLabel = mode === 'pal' ? 'נתח פלינדרומים' : mode === 'long' ? 'מצא תיבות ארוכות' : mode === 'overlap' ? 'מצא חפיפות מילים' : mode === 'skipSearch' ? 'חפש בדילוגי אותיות' : mode === 'wordLetters' ? 'חפש באותיות המילים' : mode === 'atbash' ? 'חפש בקוד אתב״ש' : 'מצא פסוקים לפי ספירת אות';
 
       const metricLabelForCard = (res) => {
         if (res.kind === 'letterCount') return `${res.length} מופעים${res.meta?.displayLetter ? ` • אות: ${res.meta.displayLetter}` : ''}`;
         if (res.kind === 'overlap') return `אורך חפיפה: ${res.length} • מילים: ${res.wordCount || 2}`;
         if (res.kind === 'skipSearch') return `דילוג: ${res.length} • אותיות: ${res.wordCount}`;
+        if (res.kind === 'wordLetters') return `${res.wordCount} מילים • ${res.meta?.details || ''}`;
+        if (res.kind === 'atbash') return `${res.length} אותיות • קוד אתב״ש`;
         return `${res.length} אותיות`;
       };
 
@@ -656,6 +931,8 @@
         if (mode === 'letterCount') return 'אין תוצאות — הדבק טקסט, בחר אות/תנאי ולחץ "מצא".';
         if (mode === 'overlap') return 'אין תוצאות — הדבק טקסט, בחר מינימום חפיפה ולחץ "מצא".';
         if (mode === 'skipSearch') return 'אין תוצאות — הדבק טקסט, כתוב מילה, בחר טווח דילוגים ולחץ "חפש".';
+        if (mode === 'wordLetters') return 'אין תוצאות — הדבק טקסט, כתוב מילה לחיפוש ובחר מיקום וכיוון.';
+        if (mode === 'atbash') return 'אין תוצאות — הדבק טקסט וכתוב מילה רגילה או מילה בקוד אתב״ש.';
         return 'אין תוצאות — הדבק טקסט ולחץ "מצא".';
       };
 
@@ -663,14 +940,16 @@
 
         React.createElement('header', { className: 'text-center mb-8' },
           React.createElement('h1', { className: 'text-4xl font-bold tanakh-font text-stone-800' },
-            'מגלה פלינדרומים / תיבות ארוכות / ספירת אות / חפיפת מילים / דילוגי אותיות'),
+            'מגלה פלינדרומים / תיבות ארוכות / ספירת אות / חפיפת מילים / דילוגי אותיות / אותיות במילים / אתב״ש'),
           React.createElement('div', { className: 'mt-4 flex flex-col items-center gap-3' },
             React.createElement('div', { className: 'flex flex-wrap justify-center gap-2' },
               React.createElement(ModeButton, { value: 'pal', icon: React.createElement(Sparkles, { size: 16 }), label: 'פלינדרומים' }),
               React.createElement(ModeButton, { value: 'long', icon: React.createElement(TextSearch, { size: 16 }), label: 'תיבות ארוכות' }),
               React.createElement(ModeButton, { value: 'letterCount', icon: React.createElement(Sigma, { size: 16 }), label: 'ספירת אות' }),
               React.createElement(ModeButton, { value: 'overlap', icon: React.createElement(Link2, { size: 16 }), label: 'חפיפת מילים' }),
-              React.createElement(ModeButton, { value: 'skipSearch', icon: React.createElement(TextSearch, { size: 16 }), label: 'דילוגי אותיות' })
+              React.createElement(ModeButton, { value: 'skipSearch', icon: React.createElement(TextSearch, { size: 16 }), label: 'דילוגי אותיות' }),
+              React.createElement(ModeButton, { value: 'wordLetters', icon: React.createElement(TextSearch, { size: 16 }), label: 'אותיות במילים' }),
+              React.createElement(ModeButton, { value: 'atbash', icon: React.createElement(TextSearch, { size: 16 }), label: 'אתב״ש' })
             ),
             React.createElement('input', {
               type: 'password', placeholder: 'הזן מפתח Gemini API כאן...',
@@ -795,6 +1074,64 @@
               )
             ),
 
+            mode === 'wordLetters' && React.createElement('div', { className: 'grid grid-cols-1 md:grid-cols-5 gap-3 items-end' },
+              React.createElement('div', null,
+                React.createElement('div', { className: 'text-sm font-bold text-stone-700 mb-1' }, 'מילה לחיפוש'),
+                React.createElement('input', { className: 'w-full p-2 border rounded-lg bg-white shadow-sm text-sm text-center', value: wordLetterTarget, onChange: (e) => setWordLetterTarget(e.target.value), disabled: isSearching })
+              ),
+              React.createElement('div', null,
+                React.createElement('div', { className: 'text-sm font-bold text-stone-700 mb-1' }, 'מיקום האות בכל מילה'),
+                React.createElement('select', { className: 'w-full p-2 border rounded-lg bg-white shadow-sm text-sm', value: wordLetterPosition, onChange: (e) => setWordLetterPosition(e.target.value), disabled: isSearching },
+                  React.createElement('option', { value: 'all' }, '1–4 (הכול)'),
+                  React.createElement('option', { value: '1' }, 'אות ראשונה'),
+                  React.createElement('option', { value: '2' }, 'אות שנייה'),
+                  React.createElement('option', { value: '3' }, 'אות שלישית'),
+                  React.createElement('option', { value: '4' }, 'אות רביעית')
+                )
+              ),
+              React.createElement('div', null,
+                React.createElement('div', { className: 'text-sm font-bold text-stone-700 mb-1' }, 'מאיזה צד של המילה'),
+                React.createElement('select', { className: 'w-full p-2 border rounded-lg bg-white shadow-sm text-sm', value: wordLetterSide, onChange: (e) => setWordLetterSide(e.target.value), disabled: isSearching },
+                  React.createElement('option', { value: 'start' }, 'מההתחלה'),
+                  React.createElement('option', { value: 'end' }, 'מהסוף'),
+                  React.createElement('option', { value: 'both' }, 'שניהם')
+                )
+              ),
+              React.createElement('div', null,
+                React.createElement('div', { className: 'text-sm font-bold text-stone-700 mb-1' }, 'כיוון הקריאה בין המילים'),
+                React.createElement('select', { className: 'w-full p-2 border rounded-lg bg-white shadow-sm text-sm', value: wordLetterDirection, onChange: (e) => setWordLetterDirection(e.target.value), disabled: isSearching || wordLetterOrder === 'any' },
+                  React.createElement('option', { value: 'forward' }, 'קדימה'),
+                  React.createElement('option', { value: 'backward' }, 'אחורה'),
+                  React.createElement('option', { value: 'both' }, 'שניהם')
+                )
+              ),
+              React.createElement('div', null,
+                React.createElement('div', { className: 'text-sm font-bold text-stone-700 mb-1' }, 'סדר האותיות'),
+                React.createElement('select', { className: 'w-full p-2 border rounded-lg bg-white shadow-sm text-sm', value: wordLetterOrder, onChange: (e) => setWordLetterOrder(e.target.value), disabled: isSearching },
+                  React.createElement('option', { value: 'exact' }, 'לפי הסדר'),
+                  React.createElement('option', { value: 'any' }, 'בכל סדר (אותן אותיות)')
+                )
+              )
+            ),
+
+            mode === 'atbash' && React.createElement('div', { className: 'grid grid-cols-1 md:grid-cols-2 gap-3 items-end' },
+              React.createElement('div', null,
+                React.createElement('div', { className: 'text-sm font-bold text-stone-700 mb-1' }, 'מילה רגילה או בקוד אתב״ש'),
+                React.createElement('input', { className: 'w-full p-2 border rounded-lg bg-white shadow-sm text-sm text-center', value: atbashTarget, onChange: (e) => setAtbashTarget(e.target.value), disabled: isSearching, placeholder: 'לדוגמה: שנה או בטץ' }),
+                cleanForComparison(atbashTarget) && React.createElement('div', { className: 'mt-2 p-3 rounded-lg border border-cyan-200 bg-cyan-50 text-sm text-cyan-950', 'aria-live': 'polite' },
+                  React.createElement('div', { className: 'flex flex-wrap items-center justify-between gap-2' },
+                    React.createElement('span', { className: 'font-bold' }, 'תוצאת אתב״ש:'),
+                    React.createElement('span', { className: 'text-xl tanakh-font font-bold', dir: 'rtl' }, atbashHebrewForDisplay(atbashTarget))
+                  ),
+                  React.createElement('div', { className: 'mt-1 flex flex-wrap items-center justify-between gap-2 border-t border-cyan-200 pt-1' },
+                    React.createElement('span', { className: 'font-bold' }, 'ערך מספרי (גימטריה):'),
+                    React.createElement('span', { className: 'font-bold tabular-nums' }, gematriaValue(atbashTarget))
+                  )
+                )
+              ),
+              React.createElement('div', { className: 'text-xs text-stone-500 leading-relaxed' }, 'חיפוש דו־כיווני: א↔ת, ב↔ש, ג↔ר, ד↔ק, ה↔צ, ו↔פ, ז↔ע, ח↔ס, ט↔נ, י↔מ, כ↔ל')
+            ),
+
             React.createElement('button', {
               onClick: handleAnalyze, disabled: isSearching,
               className: 'w-full md:w-64 self-center py-3 rounded-lg font-bold transition-all shadow-md flex items-center justify-center gap-2 ' +
@@ -829,7 +1166,7 @@
             React.createElement('div', { className: 'p-5 flex-1 flex flex-col items-center justify-center text-center' },
               React.createElement('div', { className: 'text-3xl tanakh-font text-stone-900 font-bold mb-1' }, res.text),
               React.createElement('div', { className: 'text-[10px] text-stone-400 mb-3' }, metricLabelForCard(res)),
-              (res.kind === 'overlap' || res.kind === 'skipSearch') && React.createElement('div', { className: 'text-xs text-stone-600 mb-3' }, res.meta?.details || ''),
+              (res.kind === 'overlap' || res.kind === 'skipSearch' || res.kind === 'wordLetters' || res.kind === 'atbash') && React.createElement('div', { className: 'text-xs text-stone-600 mb-3' }, res.meta?.details || ''),
               React.createElement('button', {
                 onClick: () => identifySource(results.indexOf(res)),
                 disabled: loadingId === res.id || res.kind === 'skipSearch',
@@ -841,13 +1178,13 @@
               )
             ),
             React.createElement('div', {
-              className: 'p-3 bg-stone-50 border-t text-[15px] text-stone-700 italic tanakh-font ' + (res.kind === 'skipSearch' ? 'skip-window' : 'line-clamp-3'),
+              className: 'p-3 bg-stone-50 border-t text-[15px] text-stone-700 italic tanakh-font ' + ((res.kind === 'skipSearch' || res.kind === 'wordLetters' || res.kind === 'atbash') ? 'skip-window' : 'line-clamp-3'),
               ...(res.kind === 'letterCount'
                 ? { dangerouslySetInnerHTML: { __html: highlightLetterHtml(res.sourceText, res.meta?.letter || normalizeHebrewLetter(letterToCount)) } }
-                : res.kind === 'skipSearch'
+                : (res.kind === 'skipSearch' || res.kind === 'wordLetters' || res.kind === 'atbash')
                   ? { dangerouslySetInnerHTML: { __html: res.sourceHtml || escapeHtml(res.sourceText) } }
                   : {})
-            }, (res.kind === 'letterCount' || res.kind === 'skipSearch') ? null : res.sourceText)
+            }, (res.kind === 'letterCount' || res.kind === 'skipSearch' || res.kind === 'wordLetters' || res.kind === 'atbash') ? null : res.sourceText)
           ))
         ),
 
