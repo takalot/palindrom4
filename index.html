@@ -59,7 +59,11 @@
     }
 
     function stripMasoraMarkers(s) {
-      return String(s || '').replace(/\{[^}]*\}/g, ' ');
+      // Also drops invisible direction marks, common in text copied from web pages and chats:
+      // next to a verse number they would make it count as letters of the verse.
+      return String(s || '')
+        .replace(/[\u034F\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g, '')
+        .replace(/\{[^}]*\}/g, ' ');
     }
 
     function stripVerseRefs(s) {
@@ -571,6 +575,39 @@
         });
     }
 
+    const lettersOnly = (text) => String(text || '').replace(/[^\u05D0-\u05EA]/g, '');
+
+    /** The verses as HTML, with the palindrome that runs from the first one to the last one marked. */
+    function highlightPalindromeHtml(verses, palindrome) {
+      const key = cleanForComparison(palindrome);
+      const parts = verses.map(verse => {
+        const ref = verseRef(verse);
+        return { ref, text: ref ? stripVerseRefs(verse) : verse };
+      });
+      const letters = [];
+      parts.forEach((part, vi) => Array.from(part.text).forEach((ch, i) => {
+        const letter = cleanForComparison(ch);
+        if (letter) letters.push({ letter, vi, i });
+      }));
+      const norm = letters.map(l => l.letter).join('');
+      let at = norm.indexOf(key);
+      while (at >= 0 && !(letters[at].vi === 0 && letters[at + key.length - 1].vi === verses.length - 1)) {
+        at = norm.indexOf(key, at + 1);
+      }
+      const first = letters[at];
+      const last = letters[at + key.length - 1];
+      return parts.map((part, vi) => {
+        const refHtml = part.ref ? `<span class="text-stone-500">${escapeHtml(part.ref)}</span> ` : '';
+        if (at < 0) return refHtml + escapeHtml(part.text);
+        const from = vi === first.vi ? first.i : 0;
+        let to = vi === last.vi ? last.i + 1 : part.text.length;
+        while (to < part.text.length && isNikud(part.text[to])) to++;
+        return refHtml + escapeHtml(part.text.slice(0, from))
+          + `<mark class="bg-amber-200 text-stone-900 font-bold rounded">${escapeHtml(part.text.slice(from, to))}</mark>`
+          + escapeHtml(part.text.slice(to));
+      }).join(' ');
+    }
+
     // ---------- Tanakh text and source lookup (no AI, no network service) ----------
     const DATA_URLS = {
       TORAH_DATA: new URL('./data/torah.js', import.meta.url).href,
@@ -727,6 +764,7 @@
       const [parashaRefs, setParashaRefs] = React.useState(true);
       const [parashaMessage, setParashaMessage] = React.useState('');
 
+      const [palFilter, setPalFilter] = React.useState('');
       const [minLength, setMinLength] = React.useState(3);
       const [crossVerseEnabled, setCrossVerseEnabled] = React.useState(true);
       const [crossVerseWindow, setCrossVerseWindow] = React.useState(1);
@@ -765,7 +803,7 @@
       // The Gemini key of earlier versions is no longer used; don't leave it in the browser.
       React.useEffect(() => { localStorage.removeItem('gemini_key'); }, []);
 
-      React.useEffect(() => { setVisibleCount(RESULTS_PAGE); setExpandedId(null); }, [mode, minLength, isSearching]);
+      React.useEffect(() => { setVisibleCount(RESULTS_PAGE); setExpandedId(null); }, [mode, minLength, palFilter, isSearching]);
 
       const openParashot = async () => {
         setParashotOpen(open => !open);
@@ -785,6 +823,7 @@
 
       const loadParashaToSearch = () => {
         setInputText(getSelectedParasha());
+        setPalFilter('');
         setResults([]);
         setParashotOpen(false);
       };
@@ -1084,7 +1123,11 @@
         }
       };
 
-      const filteredResults = (mode === 'pal') ? results.filter(r => r.length >= minLength) : results;
+      const palFilterKey = cleanForComparison(palFilter);
+      const filteredResults = (mode !== 'pal') ? results : results
+        .filter(r => r.length >= minLength && (!palFilterKey || cleanForComparison(r.text).includes(palFilterKey)))
+        // The exact sequence first, then longer ones that contain it
+        .sort((a, b) => palFilterKey ? a.length - b.length : 0);
 
       const ModeButton = ({ value, icon, label }) => {
         const active = mode === value;
@@ -1375,6 +1418,17 @@
           React.createElement(AlertCircle, { size: 16 }), emptyHint()
         ),
 
+        mode === 'pal' && results.length > 0 && React.createElement('div', { className: 'mb-6 flex flex-wrap items-center justify-center gap-3 text-sm' },
+          React.createElement('label', { className: 'flex items-center gap-2 font-bold text-stone-700' }, 'סינון התוצאות לפי אותיות:',
+            React.createElement('input', {
+              className: 'w-48 p-2 border rounded-lg bg-white shadow-sm text-center', value: palFilter,
+              placeholder: 'לדוגמה: יווי', onChange: (e) => setPalFilter(e.target.value)
+            })
+          ),
+          React.createElement('span', { role: 'status', className: 'text-stone-600' },
+            filteredResults.length ? `${filteredResults.length} תוצאות` : 'אין תוצאה מתאימה')
+        ),
+
         filteredResults.length > 0 && React.createElement('div', { className: 'grid-container' },
           filteredResults.slice(0, visibleCount).map((res, i) => React.createElement('div', {
             key: res.id,
@@ -1392,6 +1446,7 @@
             ),
             React.createElement('div', { className: 'p-5 flex-1 flex flex-col items-center justify-center text-center' },
               React.createElement('div', { className: 'text-3xl tanakh-font text-stone-900 font-bold mb-1' }, res.text),
+              res.kind === 'pal' && React.createElement('div', { className: 'pal-letters text-base font-bold text-amber-800' }, lettersOnly(res.text)),
               React.createElement('div', { className: 'text-[10px] text-stone-400 mb-3' }, metricLabelForCard(res)),
               (res.kind === 'overlap' || res.kind === 'skipSearch' || res.kind === 'wordLetters' || res.kind === 'atbash') && React.createElement('div', { className: 'text-xs text-stone-600 mb-3' }, res.meta?.details || ''),
               res.places?.length > 1 && React.createElement('button', {
@@ -1399,7 +1454,7 @@
                 className: 'mb-3 text-xs font-bold text-sky-800 underline'
               }, `מופיע ב-${res.places.length} מקומות`),
               expandedId === res.id && React.createElement('ul', { className: 'mb-3 w-full max-h-56 overflow-y-auto text-right text-sm tanakh-font border rounded-lg divide-y' },
-                res.places.slice(0, 200).map(([a, b], k) => React.createElement('li', { key: k, className: 'p-2' }, res.allVerses.slice(a, b + 1).join(' '))),
+                res.places.slice(0, 200).map(([a, b], k) => React.createElement('li', { key: k, className: 'p-2', dangerouslySetInnerHTML: { __html: highlightPalindromeHtml(res.allVerses.slice(a, b + 1), res.text) } })),
                 res.places.length > 200 && React.createElement('li', { className: 'p-2 text-stone-500' }, `ועוד ${res.places.length - 200} מקומות`)
               ),
               React.createElement('button', {
@@ -1413,13 +1468,14 @@
               )
             ),
             React.createElement('div', {
-              className: 'p-3 bg-stone-50 border-t text-[15px] text-stone-700 italic tanakh-font ' + ((res.kind === 'skipSearch' || res.kind === 'wordLetters' || res.kind === 'atbash') ? 'skip-window' : 'line-clamp-3'),
+              className: 'p-3 bg-stone-50 border-t text-[15px] text-stone-700 italic tanakh-font ' + ((res.kind === 'skipSearch' || res.kind === 'wordLetters' || res.kind === 'atbash') ? 'skip-window' : res.kind === 'pal' ? '' : 'line-clamp-3'),
               ...(res.kind === 'letterCount'
                 ? { dangerouslySetInnerHTML: { __html: highlightLetterHtml(res.sourceText, res.meta?.letter || normalizeHebrewLetter(letterToCount)) } }
+                : res.kind === 'pal' ? { dangerouslySetInnerHTML: { __html: highlightPalindromeHtml(res.verses, res.text) } }
                 : (res.kind === 'skipSearch' || res.kind === 'wordLetters' || res.kind === 'atbash')
                   ? { dangerouslySetInnerHTML: { __html: res.sourceHtml || escapeHtml(res.sourceText) } }
                   : {})
-            }, (res.kind === 'letterCount' || res.kind === 'skipSearch' || res.kind === 'wordLetters' || res.kind === 'atbash') ? null : res.sourceText)
+            }, (res.kind === 'pal' || res.kind === 'letterCount' || res.kind === 'skipSearch' || res.kind === 'wordLetters' || res.kind === 'atbash') ? null : res.sourceText)
           ))
         ),
 
