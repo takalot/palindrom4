@@ -285,68 +285,93 @@
       return html;
     }
 
-    function findWordLetterMatches(rawText, targetInput, positionChoice, sideChoice, directionChoice, orderChoice) {
+    /**
+     * Finds the target's letters spread over consecutive words:
+     * - position 1-4: one letter from each word, at the same place in every word
+     * - 'run': adjacent letters that pass from the end of one word to the start of the next
+     * With `acrossVerses` the words may continue into the following verses.
+     */
+    function findWordLetterMatches(rawText, targetInput, positionChoice, sideChoice, directionChoice, orderChoice, acrossVerses) {
       const target = cleanForComparison(targetInput);
       if (!target) return [];
-      const targetDisplay = String(targetInput || '')
-        .replace(/[\u0591-\u05C7]/g, '')
-        .replace(/[^\u05D0-\u05EA]/g, '');
+      const targetDisplay = lettersOnly(targetInput);
+      const size = target.length;
+      const anyOrder = orderChoice === 'any';
+      const sortLetters = (text) => Array.from(text).sort().join('');
+      const targetKey = anyOrder ? sortLetters(target) : target;
+      const isMatch = (text) => (anyOrder ? sortLetters(text) : text) === targetKey;
 
-      const positions = positionChoice === 'all' ? [1, 2, 3, 4] : [Number(positionChoice)];
+      const positions = positionChoice === 'all' ? [1, 2, 3, 4] : positionChoice === 'run' ? [] : [Number(positionChoice)];
       const sides = sideChoice === 'both' ? ['start', 'end'] : [sideChoice];
       // With free letter order, forward/backward describe the same group of words.
       // Scan it once in textual order to avoid duplicate results.
-      const directions = orderChoice === 'any'
+      const directions = anyOrder
         ? ['forward']
         : (directionChoice === 'both' ? ['forward', 'backward'] : [directionChoice]);
-      const targetKey = orderChoice === 'any'
-        ? Array.from(target).sort().join('')
-        : target;
-      const verses = splitIntoVerses(rawText);
+
+      const verses = splitIntoVerses(rawText).map(verse => {
+        const display = verse.replace(/\s+/g, ' ').trim();
+        return { display, scan: stripVerseRefs(display).replace(/\s+/g, ' ').trim() };
+      });
+      const words = [];
+      verses.forEach(({ scan }, vi) => extractWords(scan.replace(/[-–—]/g, ' '))
+        .forEach((text, wi) => words.push({ text, vi, wi })));
+
       const matches = [];
-      const seen = new Set();
+      const addMatch = (firstVerse, lastVerse, details) => {
+        const own = verses.slice(firstVerse, lastVerse + 1);
+        matches.push({ target, targetDisplay, order: orderChoice, verses: own.map(v => v.display), firstVerse, ...details });
+      };
 
-      verses.forEach((verse, verseIndex) => {
-        const verseRaw = String(verse || '').trim();
-        const verseDisplay = stripMasoraMarkers(verseRaw).replace(/\s+/g, ' ').trim();
-        const verseScan = stripVerseRefs(verseDisplay).replace(/\s+/g, ' ').trim();
-        const words = extractWords(verseScan.replace(/[-–—]/g, ' '));
-
-        positions.forEach((position) => sides.forEach((side) => directions.forEach((direction) => {
-          const step = direction === 'backward' ? -1 : 1;
-          for (let start = 0; start < words.length; start++) {
-            const indexes = Array.from({ length: target.length }, (_, offset) => start + (offset * step));
-            if (indexes.some(index => index < 0 || index >= words.length)) continue;
-
-            const selected = indexes.map(index => wordLetterAt(words[index], position, side));
-            if (selected.some(letter => !letter)) continue;
-            const selectedText = selected.join('');
-            const selectedKey = orderChoice === 'any'
-              ? Array.from(selectedText).sort().join('')
-              : selectedText;
-            if (selectedKey !== targetKey) continue;
-
-            const rangeKey = [...indexes].sort((a, b) => a - b).join('-');
-            const key = `${verseIndex}|${position}|${side}|${direction}|${rangeKey}|${target}`;
-            if (seen.has(key)) continue;
-            seen.add(key);
-
-            const orderedWords = indexes.map(index => words[index]);
-            matches.push({
-              target,
-              targetDisplay,
-              position,
-              side,
-              direction,
-              order: orderChoice,
-              selectedText,
-              words: orderedWords,
-              verseDisplay,
-              sourceHtml: highlightVerseWordLettersHtml(verseDisplay, verseScan, indexes, position, side)
+      positions.forEach((position) => sides.forEach((side) => {
+        const letters = words.map(word => wordLetterAt(word.text, position, side));
+        directions.forEach((direction) => {
+          for (let start = 0; start + size <= words.length; start++) {
+            const group = letters.slice(start, start + size);
+            if (direction === 'backward') group.reverse();
+            if (group.includes('')) continue;
+            const selectedText = group.join('');
+            if (!isMatch(selectedText)) continue;
+            const used = words.slice(start, start + size);
+            const firstVerse = used[0].vi, lastVerse = used[size - 1].vi;
+            if (lastVerse > firstVerse && !acrossVerses) continue;
+            addMatch(firstVerse, lastVerse, {
+              position, side, direction, selectedText, wordCount: size,
+              renderSource: () => verses.slice(firstVerse, lastVerse + 1).map((verse, k) => highlightVerseWordLettersHtml(
+                verse.display, verse.scan, used.filter(w => w.vi === firstVerse + k).map(w => w.wi), position, side)).join(' ')
             });
           }
-        })));
-      });
+        });
+      }));
+
+      if ((positionChoice === 'all' || positionChoice === 'run') && size >= 2) {
+        let text = '';
+        const wordOf = [];
+        const verseStart = [];
+        words.forEach((word, index) => {
+          const clean = cleanForComparison(word.text);
+          if (verseStart[word.vi] === undefined) verseStart[word.vi] = text.length;
+          text += clean;
+          for (let i = 0; i < clean.length; i++) wordOf.push(index);
+        });
+        directions.forEach((direction) => {
+          for (let at = 0; at + size <= text.length; at++) {
+            const firstWord = wordOf[at], lastWord = wordOf[at + size - 1];
+            if (firstWord === lastWord) continue;
+            let selectedText = text.slice(at, at + size);
+            if (direction === 'backward') selectedText = Array.from(selectedText).reverse().join('');
+            if (!isMatch(selectedText)) continue;
+            const firstVerse = words[firstWord].vi, lastVerse = words[lastWord].vi;
+            if (lastVerse > firstVerse && !acrossVerses) continue;
+            const offset = at - verseStart[firstVerse];
+            const own = verses.slice(firstVerse, lastVerse + 1).map(v => v.display);
+            addMatch(firstVerse, lastVerse, {
+              position: 'run', direction, selectedText, wordCount: lastWord - firstWord + 1,
+              renderSource: () => highlightLettersHtml(own, offset, size)
+            });
+          }
+        });
+      }
 
       return matches;
     }
@@ -577,9 +602,8 @@
 
     const lettersOnly = (text) => String(text || '').replace(/[^\u05D0-\u05EA]/g, '');
 
-    /** The verses as HTML, with the palindrome that runs from the first one to the last one marked. */
-    function highlightPalindromeHtml(verses, palindrome) {
-      const key = cleanForComparison(palindrome);
+    // The letters of consecutive verses, without their verse numbers: { letter, vi, i }.
+    function versesToLetters(verses) {
       const parts = verses.map(verse => {
         const ref = verseRef(verse);
         return { ref, text: ref ? stripVerseRefs(verse) : verse };
@@ -589,16 +613,17 @@
         const letter = cleanForComparison(ch);
         if (letter) letters.push({ letter, vi, i });
       }));
-      const norm = letters.map(l => l.letter).join('');
-      let at = norm.indexOf(key);
-      while (at >= 0 && !(letters[at].vi === 0 && letters[at + key.length - 1].vi === verses.length - 1)) {
-        at = norm.indexOf(key, at + 1);
-      }
+      return { parts, letters };
+    }
+
+    /** The verses as HTML, with `count` adjacent letters marked from letter number `at`. */
+    function highlightLettersHtml(verses, at, count) {
+      const { parts, letters } = versesToLetters(verses);
       const first = letters[at];
-      const last = letters[at + key.length - 1];
+      const last = letters[at + count - 1];
       return parts.map((part, vi) => {
         const refHtml = part.ref ? `<span class="text-stone-500">${escapeHtml(part.ref)}</span> ` : '';
-        if (at < 0) return refHtml + escapeHtml(part.text);
+        if (!first || !last || vi < first.vi || vi > last.vi) return refHtml + escapeHtml(part.text);
         const from = vi === first.vi ? first.i : 0;
         let to = vi === last.vi ? last.i + 1 : part.text.length;
         while (to < part.text.length && isNikud(part.text[to])) to++;
@@ -606,6 +631,18 @@
           + `<mark class="bg-amber-200 text-stone-900 font-bold rounded">${escapeHtml(part.text.slice(from, to))}</mark>`
           + escapeHtml(part.text.slice(to));
       }).join(' ');
+    }
+
+    /** The verses as HTML, with the palindrome that runs from the first one to the last one marked. */
+    function highlightPalindromeHtml(verses, palindrome) {
+      const key = cleanForComparison(palindrome);
+      const { letters } = versesToLetters(verses);
+      const norm = letters.map(l => l.letter).join('');
+      let at = norm.indexOf(key);
+      while (at >= 0 && !(letters[at].vi === 0 && letters[at + key.length - 1].vi === verses.length - 1)) {
+        at = norm.indexOf(key, at + 1);
+      }
+      return highlightLettersHtml(verses, at, key.length);
     }
 
     // ---------- Tanakh text and source lookup (no AI, no network service) ----------
@@ -735,7 +772,7 @@
 
     // Favourites live in localStorage, so keep the list of places as short text.
     function toSaved(item) {
-      const { places, allVerses, ...saved } = item;
+      const { places, allVerses, renderSource, ...saved } = item;
       if (!places || places.length < 2) return saved;
       const refs = places.slice(0, 50).map(([a, b]) => placeLabel(allVerses.slice(a, b + 1))).filter(Boolean).join('; ');
       const details = `מופיע ב-${places.length} מקומות` + (refs ? `: ${refs}${places.length > 50 ? '…' : ''}` : '');
@@ -789,6 +826,7 @@
       const [wordLetterSide, setWordLetterSide] = React.useState('both');
       const [wordLetterDirection, setWordLetterDirection] = React.useState('both');
       const [wordLetterOrder, setWordLetterOrder] = React.useState('exact');
+      const [wordLetterAcross, setWordLetterAcross] = React.useState(true);
 
       const [atbashTarget, setAtbashTarget] = React.useState('');
 
@@ -962,18 +1000,19 @@
             const directionLabel = { forward: 'קדימה', backward: 'אחורה' };
             const orderLabel = { exact: 'לפי הסדר', any: 'בכל סדר' };
             const matches = findWordLetterMatches(
-              inputText, wordLetterTarget, wordLetterPosition, wordLetterSide, wordLetterDirection, wordLetterOrder
+              inputText, wordLetterTarget, wordLetterPosition, wordLetterSide, wordLetterDirection, wordLetterOrder, wordLetterAcross
             );
             setResults(matches.map((match, idx) => ({
               kind: 'wordLetters',
               text: match.targetDisplay || match.target,
-              sourceText: match.verseDisplay,
-              sourceHtml: match.sourceHtml,
+              sourceText: match.verses.join(' '),
+              verses: match.verses,
+              renderSource: match.renderSource,
               location: 'לחץ לזיהוי מקור',
               length: match.target.length,
-              wordCount: match.words.length,
+              wordCount: match.wordCount,
               meta: {
-                details: `אות ${match.position} ${sideLabel[match.side]} • ${orderLabel[match.order]}${match.order === 'exact' ? ` • קריאה ${directionLabel[match.direction]}` : ` • נמצא: ${match.selectedText}`}`,
+                details: `${match.position === 'run' ? 'רצף בין מילים' : `אות ${match.position} ${sideLabel[match.side]}`} • ${orderLabel[match.order]}${match.order === 'exact' ? ` • קריאה ${directionLabel[match.direction]}` : ` • נמצא: ${match.selectedText}`}`,
                 position: match.position,
                 side: match.side,
                 direction: match.direction,
@@ -1352,7 +1391,8 @@
               React.createElement('div', null,
                 React.createElement('div', { className: 'text-sm font-bold text-stone-700 mb-1' }, 'מיקום האות בכל מילה'),
                 React.createElement('select', { className: 'w-full p-2 border rounded-lg bg-white shadow-sm text-sm', value: wordLetterPosition, onChange: (e) => setWordLetterPosition(e.target.value), disabled: isSearching },
-                  React.createElement('option', { value: 'all' }, '1–4 (הכול)'),
+                  React.createElement('option', { value: 'all' }, 'הכול (1–4 ורצף בין מילים)'),
+                  React.createElement('option', { value: 'run' }, 'רצף אותיות בין מילים'),
                   React.createElement('option', { value: '1' }, 'אות ראשונה'),
                   React.createElement('option', { value: '2' }, 'אות שנייה'),
                   React.createElement('option', { value: '3' }, 'אות שלישית'),
@@ -1361,7 +1401,7 @@
               ),
               React.createElement('div', null,
                 React.createElement('div', { className: 'text-sm font-bold text-stone-700 mb-1' }, 'מאיזה צד של המילה'),
-                React.createElement('select', { className: 'w-full p-2 border rounded-lg bg-white shadow-sm text-sm', value: wordLetterSide, onChange: (e) => setWordLetterSide(e.target.value), disabled: isSearching },
+                React.createElement('select', { className: 'w-full p-2 border rounded-lg bg-white shadow-sm text-sm', value: wordLetterSide, onChange: (e) => setWordLetterSide(e.target.value), disabled: isSearching || wordLetterPosition === 'run' },
                   React.createElement('option', { value: 'start' }, 'מההתחלה'),
                   React.createElement('option', { value: 'end' }, 'מהסוף'),
                   React.createElement('option', { value: 'both' }, 'שניהם')
@@ -1381,6 +1421,10 @@
                   React.createElement('option', { value: 'exact' }, 'לפי הסדר'),
                   React.createElement('option', { value: 'any' }, 'בכל סדר (אותן אותיות)')
                 )
+              ),
+              React.createElement('label', { className: 'flex items-center gap-2 cursor-pointer select-none text-sm md:col-span-5' },
+                React.createElement('input', { type: 'checkbox', checked: wordLetterAcross, onChange: (e) => setWordLetterAcross(e.target.checked), disabled: isSearching }),
+                'חיפוש גם בין פסוקים'
               )
             ),
 
@@ -1473,7 +1517,7 @@
                 ? { dangerouslySetInnerHTML: { __html: highlightLetterHtml(res.sourceText, res.meta?.letter || normalizeHebrewLetter(letterToCount)) } }
                 : res.kind === 'pal' ? { dangerouslySetInnerHTML: { __html: highlightPalindromeHtml(res.verses, res.text) } }
                 : (res.kind === 'skipSearch' || res.kind === 'wordLetters' || res.kind === 'atbash')
-                  ? { dangerouslySetInnerHTML: { __html: res.sourceHtml || escapeHtml(res.sourceText) } }
+                  ? { dangerouslySetInnerHTML: { __html: res.sourceHtml || res.renderSource?.() || escapeHtml(res.sourceText) } }
                   : {})
             }, (res.kind === 'pal' || res.kind === 'letterCount' || res.kind === 'skipSearch' || res.kind === 'wordLetters' || res.kind === 'atbash') ? null : res.sourceText)
           ))
