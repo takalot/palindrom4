@@ -47,7 +47,7 @@
     import { createRoot } from 'react-dom/client';
     import {
       Trash2, Bookmark, Save, SlidersHorizontal, MapPin, Loader2, AlertCircle,
-      Sparkles, TextSearch, Sigma, Link2
+      Sparkles, TextSearch, Sigma, Link2, BookOpen, Copy
     } from 'lucide-react';
 
     // ---------- Utils ----------
@@ -82,13 +82,13 @@
         .filter(Boolean);
     }
 
-    function isPalindrome(str) {
-      const clean = cleanForComparison(str);
-      return clean.length >= 3 && clean === clean.split('').reverse().join('');
-    }
+    // A Hebrew word: letters with their nikud and taamim. The range 0591-05C7 also holds
+    // maqaf (05BE), paseq (05C0), sof pasuq (05C3) and inverted nun (05C6), which separate words.
+    const MARKS = '\\u0591-\\u05BD\\u05BF\\u05C1\\u05C2\\u05C4\\u05C5\\u05C7';
+    const WORD_PATTERN = `[\\u05D0-\\u05EA][\\u05D0-\\u05EA${MARKS}]*`;
 
     function extractWords(line) {
-      return (String(line || '').match(/[\u05D0-\u05EA][\u05D0-\u05EA\u0591-\u05C7]*/g) || []);
+      return (String(line || '').match(new RegExp(WORD_PATTERN, 'g')) || []);
     }
 
     function normalizeHebrewLetter(input) {
@@ -174,7 +174,7 @@
       const prefix = scanStart >= 0 ? verseDisplay.slice(0, scanStart) : '';
       const suffix = scanStart >= 0 ? verseDisplay.slice(scanStart + verseScan.length) : '';
       const selected = new Set(selectedIndexes);
-      const wordPattern = /[\u05D0-\u05EA][\u05D0-\u05EA\u0591-\u05C7]*/g;
+      const wordPattern = new RegExp(WORD_PATTERN, 'g');
       let html = escapeHtml(prefix);
       let lastIndex = 0;
       let wordIndex = 0;
@@ -261,7 +261,7 @@
       const prefix = scanStart >= 0 ? verseDisplay.slice(0, scanStart) : '';
       const suffix = scanStart >= 0 ? verseDisplay.slice(scanStart + verseScan.length) : '';
       const selected = new Set(selectedIndexes);
-      const wordPattern = /[\u05D0-\u05EA][\u05D0-\u05EA\u0591-\u05C7]*/g;
+      const wordPattern = new RegExp(WORD_PATTERN, 'g');
       let html = escapeHtml(prefix);
       let lastIndex = 0;
       let wordIndex = 0;
@@ -356,7 +356,7 @@
     function isNikud(ch) {
       const cp = ch.codePointAt(0);
       // nikud U+05B0–U+05C7, cantillation U+0591–U+05AF
-      return (cp >= 0x0591 && cp <= 0x05C7);
+      return cp >= 0x0591 && cp <= 0x05C7 && cp !== 0x05BE && cp !== 0x05C0 && cp !== 0x05C3 && cp !== 0x05C6;
     }
 
     function isSpaceOrPunct(ch) {
@@ -512,7 +512,199 @@
       return new Promise(r => setTimeout(r, 0));
     }
 
+    // ---------- Palindrome search ----------
+    const MAX_PALINDROME_LETTERS = 50;
+
+    /**
+     * Finds every palindrome by expanding from its centre over the letters alone, so nikud,
+     * spaces and punctuation never count towards the length.
+     * A palindrome may span up to `windowSize` extra verses, always consecutive ones.
+     * Each distinct palindrome is returned once, with all the places ([firstVerse, lastVerse]) it occurs in.
+     */
+    async function findPalindromes(verseTexts, windowSize, onProgress) {
+      const scan = verseTexts.join(' ');
+      const letters = [];
+      const origIndex = [];
+      const verseOf = [];
+      let offset = 0;
+      verseTexts.forEach((verse, vi) => {
+        for (let i = 0; i < verse.length; i++) {
+          const letter = cleanForComparison(verse[i]);
+          if (letter) { letters.push(letter); origIndex.push(offset + i); verseOf.push(vi); }
+        }
+        offset += verse.length + 1;
+      });
+      const norm = letters.join('');
+      const n = norm.length;
+      const found = new Map();
+
+      const expand = (l, r) => {
+        while (l >= 0 && r < n && norm[l] === norm[r]
+               && r - l < MAX_PALINDROME_LETTERS && verseOf[r] - verseOf[l] <= windowSize) {
+          if (r - l >= 2) {
+            const key = norm.slice(l, r + 1);
+            const place = [verseOf[l], verseOf[r]];
+            const entry = found.get(key);
+            if (!entry) {
+              found.set(key, { l, r, places: [place] });
+            } else {
+              const last = entry.places[entry.places.length - 1];
+              if (last[0] !== place[0] || last[1] !== place[1]) entry.places.push(place);
+            }
+          }
+          l--; r++;
+        }
+      };
+
+      for (let c = 0; c < n; c++) {
+        expand(c, c);
+        expand(c, c + 1);
+        if (c % 20000 === 19999) { onProgress?.(Math.round((c / n) * 100)); await yieldToUI(); }
+      }
+
+      return Array.from(found.values())
+        .sort((a, b) => (b.r - b.l) - (a.r - a.l) || a.l - b.l)
+        .map(({ l, r, places }) => {
+          let end = origIndex[r] + 1;
+          while (end < scan.length && isNikud(scan[end])) end++;
+          return { text: scan.slice(origIndex[l], end), length: r - l + 1, places };
+        });
+    }
+
+    // ---------- Tanakh text and source lookup (no AI, no network service) ----------
+    const DATA_URLS = {
+      TORAH_DATA: new URL('./data/torah.js', import.meta.url).href,
+      NACH_DATA: new URL('./data/nach.js', import.meta.url).href
+    };
+    const dataPromises = {};
+
+    // A <script> tag rather than fetch(), so it also works when index.html is opened from disk.
+    function loadData(name) {
+      if (!dataPromises[name]) {
+        dataPromises[name] = new Promise((resolve, reject) => {
+          const script = document.createElement('script');
+          script.src = DATA_URLS[name];
+          script.onload = () => window[name] ? resolve(window[name]) : reject(new Error(name));
+          script.onerror = () => reject(new Error(name));
+          document.head.appendChild(script);
+        }).catch((err) => { delete dataPromises[name]; throw err; });
+      }
+      return dataPromises[name];
+    }
+
+    function hebrewNumeral(num) {
+      let rest = num, out = '';
+      for (const [value, letter] of [[400,'ת'],[300,'ש'],[200,'ר'],[100,'ק'],[90,'צ'],[80,'פ'],[70,'ע'],[60,'ס'],[50,'נ'],
+        [40,'מ'],[30,'ל'],[20,'כ'],[16,'טז'],[15,'טו'],[10,'י'],[9,'ט'],[8,'ח'],[7,'ז'],[6,'ו'],[5,'ה'],[4,'ד'],[3,'ג'],[2,'ב'],[1,'א']]) {
+        while (rest >= value) { out += letter; rest -= value; }
+      }
+      return out;
+    }
+
+    function verseRef(display) {
+      const m = String(display || '').match(/^\s*([א-ת]{1,4},[א-ת]{1,3})\s/);
+      return m ? m[1] : '';
+    }
+
+    // Every verse of the Tanakh: { book, ref, norm }, plus a map from letters to verses.
+    let tanakhIndex = null;
+    async function getTanakhIndex() {
+      if (tanakhIndex) return tanakhIndex;
+      const [torah, nach] = await Promise.all([loadData('TORAH_DATA'), loadData('NACH_DATA')]);
+      const verses = [];
+      const add = (book, c, v, norm) => verses.push({ book, ref: `${hebrewNumeral(c + 1)},${hebrewNumeral(v + 1)}`, norm });
+      torah.text.forEach((chapters, b) => chapters.forEach((chapter, c) =>
+        chapter.forEach((text, v) => add(torah.books[b], c, v, cleanForComparison(text)))));
+      nach.forEach(([book, data]) => data.split(';').forEach((chapter, c) =>
+        chapter.split(',').forEach((text, v) =>
+          add(book, c, v, text.replace(/[a-v]/g, ch => HEBREW_ALPHABET[ch.charCodeAt(0) - 97])))));
+      const byText = new Map();
+      verses.forEach(v => { if (byText.has(v.norm)) byText.get(v.norm).push(v); else byText.set(v.norm, [v]); });
+      tanakhIndex = { verses, byText };
+      return tanakhIndex;
+    }
+
+    // Share of letter pairs two texts have in common, 0 to 1. Tolerates small spelling differences.
+    function textSimilarity(a, b) {
+      if (a.length < 2 || b.length < 2) return 0;
+      const pairs = new Map();
+      for (let i = 0; i < a.length - 1; i++) { const p = a.slice(i, i + 2); pairs.set(p, (pairs.get(p) || 0) + 1); }
+      let common = 0;
+      for (let i = 0; i < b.length - 1; i++) {
+        const p = b.slice(i, i + 2);
+        if (pairs.get(p) > 0) { pairs.set(p, pairs.get(p) - 1); common++; }
+      }
+      return (2 * common) / (a.length + b.length - 2);
+    }
+
+    /** Names the place of one verse (or part of one), or returns '' when it isn't found. */
+    function locateVerse(index, display) {
+      const ref = verseRef(display);
+      const norm = cleanForComparison(stripVerseRefs(stripMasoraMarkers(display)));
+      let hits = index.byText.get(norm) || [];
+      if (ref && hits.some(v => v.ref === ref)) hits = hits.filter(v => v.ref === ref);
+      if (!hits.length && ref) {
+        const best = index.verses.filter(v => v.ref === ref)
+          .map(v => ({ v, score: textSimilarity(v.norm, norm) }))
+          .sort((a, b) => b.score - a.score)[0];
+        if (best && best.score >= 0.8) hits = [best.v];
+      }
+      if (!hits.length && norm.length >= 8) hits = index.verses.filter(v => v.norm.includes(norm));
+      if (!hits.length) return '';
+      const names = hits.slice(0, 3).map(v => `${v.book} ${v.ref}`).join(' / ');
+      return hits.length > 3 ? `${names} ועוד ${hits.length - 3}` : names;
+    }
+
+    // ---------- Weekly portions ----------
+    function formatVerseText(text, style) {
+      if (style === 'full') return text;
+      const marks = style === 'nikud' ? /[֑-ֽ֯׀]/g : /[֑-ֽֿ-ׇׂׅׄ]/g;
+      return text.replace(marks, '').replace(/ +/g, ' ').trim();
+    }
+
+    function parashaText(torah, parasha, style, withRefs) {
+      const [, book, c1, v1, c2, v2] = parasha;
+      const lines = [];
+      for (let c = c1; c <= c2; c++) {
+        const chapter = torah.text[book][c - 1];
+        const to = c === c2 ? v2 : chapter.length;
+        for (let v = c === c1 ? v1 : 1; v <= to; v++) {
+          lines.push((withRefs ? `${hebrewNumeral(c)},${hebrewNumeral(v)} ` : '') + formatVerseText(chapter[v - 1], style));
+        }
+      }
+      return lines.join('\n');
+    }
+
+    async function copyToClipboard(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {
+        // No clipboard permission, or the page was opened from disk
+        const area = document.createElement('textarea');
+        area.value = text;
+        area.style.cssText = 'position:fixed;top:0;opacity:0';
+        document.body.appendChild(area);
+        area.select();
+        const ok = document.execCommand('copy');
+        area.remove();
+        if (!ok) throw new Error('copy failed');
+      }
+    }
+
     // ---------- App ----------
+    const RESULTS_PAGE = 120;
+
+    const placeLabel = (verses) => verses.map(v => verseRef(v)).filter(Boolean).join('–');
+
+    // Favourites live in localStorage, so keep the list of places as short text.
+    function toSaved(item) {
+      const { places, allVerses, ...saved } = item;
+      if (!places || places.length < 2) return saved;
+      const refs = places.slice(0, 50).map(([a, b]) => placeLabel(allVerses.slice(a, b + 1))).filter(Boolean).join('; ');
+      const details = `מופיע ב-${places.length} מקומות` + (refs ? `: ${refs}${places.length > 50 ? '…' : ''}` : '');
+      return { ...saved, meta: { ...saved.meta, details } };
+    }
+
     function App() {
       const [inputText, setInputText] = React.useState('');
       const [results, setResults] = React.useState([]);
@@ -523,8 +715,17 @@
         catch { return []; }
       });
 
-      const [apiKey, setApiKey] = React.useState(localStorage.getItem('gemini_key') || '');
       const [loadingId, setLoadingId] = React.useState(null);
+
+      const [visibleCount, setVisibleCount] = React.useState(RESULTS_PAGE);
+      const [expandedId, setExpandedId] = React.useState(null);
+
+      const [parashotOpen, setParashotOpen] = React.useState(false);
+      const [torah, setTorah] = React.useState(null);
+      const [parashaIndex, setParashaIndex] = React.useState(null);
+      const [parashaStyle, setParashaStyle] = React.useState('nikud');
+      const [parashaRefs, setParashaRefs] = React.useState(true);
+      const [parashaMessage, setParashaMessage] = React.useState('');
 
       const [minLength, setMinLength] = React.useState(3);
       const [crossVerseEnabled, setCrossVerseEnabled] = React.useState(true);
@@ -561,11 +762,38 @@
         localStorage.setItem('pal_favs', JSON.stringify(favorites));
       }, [favorites]);
 
+      // The Gemini key of earlier versions is no longer used; don't leave it in the browser.
+      React.useEffect(() => { localStorage.removeItem('gemini_key'); }, []);
+
+      React.useEffect(() => { setVisibleCount(RESULTS_PAGE); setExpandedId(null); }, [mode, minLength, isSearching]);
+
+      const openParashot = async () => {
+        setParashotOpen(open => !open);
+        setParashaMessage('');
+        if (torah) return;
+        try { setTorah(await loadData('TORAH_DATA')); }
+        catch { setParashaMessage('טעינת הפרשיות נכשלה. בדוק שהתיקייה data נמצאת ליד index.html ונסה שוב.'); }
+      };
+
+      const getSelectedParasha = () => parashaText(torah, torah.parashot[parashaIndex], parashaStyle, parashaRefs);
+
+      const copyParasha = async () => {
+        const name = torah.parashot[parashaIndex][0];
+        try { await copyToClipboard(getSelectedParasha()); setParashaMessage(`פרשת ${name} הועתקה ללוח`); }
+        catch { setParashaMessage('הדפדפן חסם את ההעתקה. אפשר להשתמש ב"הכנס לחיפוש" ולהעתיק משם.'); }
+      };
+
+      const loadParashaToSearch = () => {
+        setInputText(getSelectedParasha());
+        setResults([]);
+        setParashotOpen(false);
+      };
+
       const toggleFavorite = (item) => {
         const isFav = favorites.some(f => f.text === item.text && f.kind === item.kind);
         setFavorites(isFav
           ? favorites.filter(f => !(f.text === item.text && f.kind === item.kind))
-          : [...favorites, item]);
+          : [...favorites, toSaved(item)]);
       };
 
       const exportCsv = () => {
@@ -593,35 +821,19 @@
         link.click();
       };
 
-      const identifySource = async (itemIndexInResults) => {
-        if (!apiKey) { alert('אנא הזן מפתח API'); return; }
-        const item = results[itemIndexInResults];
+      const identifySource = async (item) => {
         if (!item || item.kind === 'skipSearch') return;
         setLoadingId(item.id);
+        let location;
         try {
-          const base =
-            item.kind === 'pal' ? `זהה את המקור המדויק (ספר, פרק, פסוק) של הרצף בתנ"ך: "${item.text}"`
-            : item.kind === 'long' ? `זהה את המקור המדויק (ספר, פרק, פסוק) של התיבה/מילה בתנ"ך: "${item.text}"`
-            : `זהה את המקור המדויק (ספר, פרק, פסוק) של הפסוק הבא בתנ"ך: "${item.sourceText}"`;
-
-          const extra = item.kind === 'pal' && item.meta?.crossVerse
-            ? `שים לב: הרצף חוצה בין שני פסוקים סמוכים. פסוק 1: "${item.meta.verseA}". פסוק 2: "${item.meta.verseB}".`
-            : '';
-
-          const prompt = `${base}. ${extra} החזר רק "ספר פרק:פסוק" (למשל: שמות ב:יג).`;
-          const response = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`,
-            { method: 'POST', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }) }
-          );
-          const data = await response.json();
-          const location = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-          setResults(prev => prev.map(r => r.id === item.id ? { ...r, location: location || 'לא נמצא' } : r));
+          const index = await getTanakhIndex();
+          const names = (item.verses || [item.sourceText]).map(v => locateVerse(index, v));
+          location = names.every(Boolean) ? names.join(' – ') : 'לא נמצא בתנ״ך';
         } catch {
-          setResults(prev => prev.map(r => r.id === item.id ? { ...r, location: 'לא נמצא' } : r));
-        } finally {
-          setLoadingId(null);
+          location = 'טעינת נוסח התנ״ך נכשלה — לחץ לניסיון נוסף';
         }
+        setResults(prev => prev.map(r => r.id === item.id ? { ...r, location } : r));
+        setLoadingId(null);
       };
 
       function getVerseForms(v) {
@@ -765,41 +977,16 @@
 
           // ---- PAL ----
           if (mode === 'pal') {
-            const found = []; const seen = new Set(); const total = verses.length;
-            const scanTextForPalindromes = (textToScan, sourceTextForDisplay, opts) => {
-              const mustCross = !!opts?.mustCrossBoundary;
-              const boundaryIndex = opts?.boundaryIndex ?? 0;
-              const meta = opts?.meta || {};
-              for (let len = 3; len <= 50; len++) {
-                for (let i = 0; i <= textToScan.length - len; i++) {
-                  const sub = textToScan.substring(i, i + len);
-                  if (!isPalindrome(sub)) continue;
-                  if (mustCross) { const s = i, e = i + len; if (!(s < boundaryIndex && e > boundaryIndex)) continue; }
-                  const cleanSub = sub.trim();
-                  const compareKey = cleanForComparison(cleanSub);
-                  if (!compareKey || seen.has(compareKey)) continue;
-                  seen.add(compareKey);
-                  found.push({ kind: 'pal', text: cleanSub, sourceText: sourceTextForDisplay, location: 'לחץ לזיהוי מקור', length: compareKey.length, meta, id: Math.random() });
-                }
-              }
-            };
-            for (let vi = 0; vi < total; vi++) {
-              const { verseDisplay, verseScan } = getVerseForms(verses[vi]);
-              scanTextForPalindromes(verseScan, verseDisplay, { meta: { crossVerse: false } });
-              if (crossVerseEnabled && crossVerseWindow >= 1) {
-                const w = Math.max(1, Math.min(3, crossVerseWindow | 0));
-                for (let k = 1; k <= w; k++) {
-                  if (vi + k >= total) break;
-                  const a = getVerseForms(verses[vi]); const b = getVerseForms(verses[vi + k]);
-                  const combinedScan = a.verseScan + ' ' + b.verseScan;
-                  const combinedDisplay = a.verseDisplay + ' ' + b.verseDisplay;
-                  scanTextForPalindromes(combinedScan, combinedDisplay, { mustCrossBoundary: true, boundaryIndex: a.verseScan.length + 1, meta: { crossVerse: true, verseA: a.verseDisplay, verseB: b.verseDisplay } });
-                }
-              }
-              setProgressPct(Math.round(((vi + 1) / total) * 100));
-              if ((vi % 3) === 2) await yieldToUI();
-            }
-            setResults(found); return;
+            const forms = verses.map(getVerseForms);
+            const allVerses = forms.map(f => f.verseDisplay);
+            const windowSize = crossVerseEnabled ? Math.max(1, Math.min(3, crossVerseWindow | 0)) : 0;
+            const found = await findPalindromes(forms.map(f => f.verseScan), windowSize, setProgressPct);
+            setResults(found.map((p, idx) => {
+              const [first, last] = p.places[0];
+              const own = allVerses.slice(first, last + 1);
+              return { kind: 'pal', text: p.text, sourceText: own.join(' '), verses: own, places: p.places, allVerses, location: 'לחץ לזיהוי מקור', length: p.length, meta: { crossVerse: last > first }, id: Math.random() + idx };
+            }));
+            return;
           }
 
           // ---- LONG ----
@@ -951,13 +1138,53 @@
               React.createElement(ModeButton, { value: 'wordLetters', icon: React.createElement(TextSearch, { size: 16 }), label: 'אותיות במילים' }),
               React.createElement(ModeButton, { value: 'atbash', icon: React.createElement(TextSearch, { size: 16 }), label: 'אתב״ש' })
             ),
-            React.createElement('input', {
-              type: 'password', placeholder: 'הזן מפתח Gemini API כאן...',
-              className: 'w-full max-w-md p-2 text-xs border rounded text-center bg-white shadow-sm',
-              value: apiKey,
-              onChange: (e) => { setApiKey(e.target.value); localStorage.setItem('gemini_key', e.target.value); }
-            })
+            React.createElement('button', {
+              onClick: openParashot, disabled: isSearching, 'aria-expanded': parashotOpen,
+              className: 'flex items-center gap-2 px-5 py-2 rounded-xl border border-stone-800 bg-stone-800 text-white text-sm font-bold shadow hover:bg-stone-700 disabled:opacity-60'
+            }, React.createElement(BookOpen, { size: 16 }), 'פרשיות השבוע')
           )
+        ),
+
+        parashotOpen && React.createElement('section', { className: 'bg-white rounded-2xl shadow-md p-6 mb-8 border border-stone-200', 'aria-label': 'פרשיות השבוע' },
+          !torah && !parashaMessage && React.createElement('div', { className: 'flex items-center justify-center gap-2 text-stone-600' },
+            React.createElement(Loader2, { size: 18, className: 'animate-spin' }), 'טוען פרשיות…'),
+          torah && torah.books.map((book, b) => React.createElement('div', { key: book, className: 'mb-4' },
+            React.createElement('h2', { className: 'font-bold text-amber-800 mb-2' }, book),
+            React.createElement('div', { className: 'flex flex-wrap gap-2' },
+              torah.parashot.map((p, i) => p[1] !== b ? null : React.createElement('button', {
+                key: i,
+                onClick: () => { setParashaIndex(i); setParashaMessage(''); },
+                'aria-pressed': parashaIndex === i,
+                className: 'px-3 py-1.5 rounded-lg border text-sm ' + (parashaIndex === i
+                  ? 'bg-amber-700 text-white border-amber-700 font-bold' : 'bg-stone-50 text-stone-800 border-stone-200 hover:bg-amber-50')
+              }, p[0]))
+            )
+          )),
+          torah && React.createElement('div', { className: 'flex flex-wrap items-center gap-3 border-t pt-4 text-sm' },
+            React.createElement('label', { className: 'flex items-center gap-2' }, 'נוסח:',
+              React.createElement('select', { className: 'p-2 border rounded-lg bg-white', value: parashaStyle, onChange: (e) => { setParashaStyle(e.target.value); setParashaMessage(''); } },
+                React.createElement('option', { value: 'nikud' }, 'עם ניקוד'),
+                React.createElement('option', { value: 'full' }, 'עם ניקוד וטעמים'),
+                React.createElement('option', { value: 'plain' }, 'בלי ניקוד')
+              )
+            ),
+            React.createElement('label', { className: 'flex items-center gap-2 cursor-pointer' },
+              React.createElement('input', { type: 'checkbox', checked: parashaRefs, onChange: (e) => { setParashaRefs(e.target.checked); setParashaMessage(''); } }),
+              'עם מספרי פסוקים'
+            ),
+            React.createElement('button', {
+              onClick: copyParasha, disabled: parashaIndex === null,
+              className: 'flex items-center gap-2 px-4 py-2 rounded-lg font-bold bg-amber-700 hover:bg-amber-800 text-white disabled:opacity-50 disabled:cursor-not-allowed'
+            }, React.createElement(Copy, { size: 16 }), parashaIndex === null ? 'בחר פרשה להעתקה' : `העתק את פרשת ${torah.parashot[parashaIndex][0]}`),
+            parashaIndex !== null && React.createElement('button', {
+              onClick: loadParashaToSearch,
+              className: 'px-4 py-2 rounded-lg font-bold border border-amber-700 text-amber-800 hover:bg-amber-50'
+            }, 'הכנס לחיפוש')
+          ),
+          React.createElement('div', { role: 'status', className: 'mt-3 text-sm font-bold text-emerald-800' }, parashaMessage),
+          torah && React.createElement('div', { className: 'mt-2 text-xs text-stone-500' }, 'הנוסח: ',
+            React.createElement('a', { className: 'underline', target: '_blank', rel: 'noopener', href: 'https://he.wikisource.org/wiki/%D7%9E%D7%A7%D7%A8%D7%90_%D7%A2%D7%9C_%D7%A4%D7%99_%D7%94%D7%9E%D7%A1%D7%95%D7%A8%D7%94' }, 'ויקיטקסט, מקרא על פי המסורה'),
+            ' (', React.createElement('a', { className: 'underline', target: '_blank', rel: 'noopener', href: 'https://creativecommons.org/licenses/by-sa/4.0/deed.he' }, 'CC BY-SA 4.0'), ')')
         ),
 
         React.createElement('div', { className: 'relative bg-white rounded-2xl shadow-md p-6 mb-8 border border-stone-200' },
@@ -1149,7 +1376,7 @@
         ),
 
         filteredResults.length > 0 && React.createElement('div', { className: 'grid-container' },
-          filteredResults.map((res, i) => React.createElement('div', {
+          filteredResults.slice(0, visibleCount).map((res, i) => React.createElement('div', {
             key: res.id,
             className: 'bg-white rounded-xl border border-stone-200 shadow-sm flex flex-col overflow-hidden'
           },
@@ -1167,8 +1394,16 @@
               React.createElement('div', { className: 'text-3xl tanakh-font text-stone-900 font-bold mb-1' }, res.text),
               React.createElement('div', { className: 'text-[10px] text-stone-400 mb-3' }, metricLabelForCard(res)),
               (res.kind === 'overlap' || res.kind === 'skipSearch' || res.kind === 'wordLetters' || res.kind === 'atbash') && React.createElement('div', { className: 'text-xs text-stone-600 mb-3' }, res.meta?.details || ''),
+              res.places?.length > 1 && React.createElement('button', {
+                onClick: () => setExpandedId(expandedId === res.id ? null : res.id), 'aria-expanded': expandedId === res.id,
+                className: 'mb-3 text-xs font-bold text-sky-800 underline'
+              }, `מופיע ב-${res.places.length} מקומות`),
+              expandedId === res.id && React.createElement('ul', { className: 'mb-3 w-full max-h-56 overflow-y-auto text-right text-sm tanakh-font border rounded-lg divide-y' },
+                res.places.slice(0, 200).map(([a, b], k) => React.createElement('li', { key: k, className: 'p-2' }, res.allVerses.slice(a, b + 1).join(' '))),
+                res.places.length > 200 && React.createElement('li', { className: 'p-2 text-stone-500' }, `ועוד ${res.places.length - 200} מקומות`)
+              ),
               React.createElement('button', {
-                onClick: () => identifySource(results.indexOf(res)),
+                onClick: () => identifySource(res),
                 disabled: loadingId === res.id || res.kind === 'skipSearch',
                 className: 'flex items-center gap-2 text-xs font-bold px-3 py-1.5 rounded-full transition-colors ' +
                   (res.kind === 'skipSearch' ? 'text-stone-400 bg-stone-100 cursor-default' : 'text-amber-700 bg-amber-50 hover:bg-amber-100')
@@ -1186,6 +1421,13 @@
                   : {})
             }, (res.kind === 'letterCount' || res.kind === 'skipSearch' || res.kind === 'wordLetters' || res.kind === 'atbash') ? null : res.sourceText)
           ))
+        ),
+
+        filteredResults.length > visibleCount && React.createElement('div', { className: 'mt-6 text-center' },
+          React.createElement('button', {
+            onClick: () => setVisibleCount(c => c + RESULTS_PAGE),
+            className: 'px-5 py-2 rounded-lg border border-stone-300 bg-white font-bold text-sm text-stone-700 hover:bg-stone-50'
+          }, `הצג עוד (מוצגות ${visibleCount} מתוך ${filteredResults.length})`)
         ),
 
         favorites.length > 0 && React.createElement('div', { className: 'mt-12 bg-stone-800 rounded-2xl p-6 text-white' },

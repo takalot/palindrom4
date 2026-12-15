@@ -1,20 +1,26 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
-</div>
+# תוכנת חיפוש בתנ"ך
 
-# Run and deploy your AI Studio app
+חיפוש בטקסט מקראי: פלינדרומים, תיבות ארוכות, ספירת אותיות, חפיפת מילים, דילוגי אותיות, אותיות במילים ואתב"ש.
+כולל העתקה של פרשת שבוע שלמה, וזיהוי המקור (ספר, פרק, פסוק) מתוך נוסח התנ"ך שבאתר, בלי AI ובלי מפתח API.
 
-This contains everything you need to run your app locally.
+## הרצה
 
-View your app in AI Studio: https://ai.studio/apps/drive/1Xf299i22Hz-l_2Q48myKzyfKkR1xrtb7
+האתר הוא `index.html` והתיקייה `data`. אפשר לפתוח את `index.html` ישירות בדפדפן (נדרש חיבור לאינטרנט עבור ספריות התצוגה), או:
 
-## Run Locally
+```
+npm install
+npm run dev
+```
 
-**Prerequisites:**  Node.js
+## קבצים
 
+- `index.html` – האפליקציה
+- `data/torah.js` – התורה עם ניקוד וטעמים, וטווחי הפרשיות
+- `data/nach.js` – אותיות הנביאים והכתובים, לזיהוי מקור
+- `tools/build_data.py` – הסקריפט שיצר את קובצי הנתונים
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+## מקור הנוסח
+
+[ויקיטקסט, מקרא על פי המסורה](https://he.wikisource.org/wiki/%D7%9E%D7%A7%D7%A8%D7%90_%D7%A2%D7%9C_%D7%A4%D7%99_%D7%94%D7%9E%D7%A1%D7%95%D7%A8%D7%94), ברישיון [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/deed.he), דרך [MAM-simple](https://github.com/bdenckla/MAM-basics/tree/main/MAM-simple). קובצי הנתונים שבתיקייה `data` מופצים באותו רישיון.
+שינויים: הטקסט מובא לפי הכתיב; בתורה נבחר נוסח ספרד ואשכנז היכן שהמקור מציין הבדל (304,805 אותיות).
+טווחי הפרשיות: [@hebcal/leyning](https://www.npmjs.com/package/@hebcal/leyning).
